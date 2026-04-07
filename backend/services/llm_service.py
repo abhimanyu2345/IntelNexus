@@ -110,6 +110,11 @@ class ActionItemExtracted(BaseModel):
 class DecisionExtracted(BaseModel):
     description: str
 
+class UnifiedAnalysis(BaseModel):
+    summary: str
+    action_items: List[ActionItemExtracted]
+    decisions: List[DecisionExtracted]
+
 class GraphNode(BaseModel):
     id: str
     label: str
@@ -219,13 +224,16 @@ def _gemini_chat(prompt: str, retries: int = 3) -> str:
             response = client.models.generate_content(
                 model="gemini-2.0-flash",
                 contents=prompt,
+                config=genai.types.GenerateContentConfig(
+                    response_mime_type="application/json"
+                )
             )
             return response.text
         except Exception as e:
             err_msg = str(e)
             if "429" in err_msg or "RESOURCE_EXHAUSTED" in err_msg:
                 if i < retries - 1:
-                    wait_time = (2 ** i) + 2  # 2s, 4s, 6s...
+                    wait_time = (2 ** i) + 5  # Increased wait time for 429
                     print(f"[*] Gemini rate limit hit. Retrying in {wait_time}s... (Attempt {i+1}/{retries})")
                     time.sleep(wait_time)
                     continue
@@ -397,112 +405,112 @@ def _heuristic_extract_decisions(text: str) -> List[DecisionExtracted]:
     return final[:15]
 
 def extract_action_items_gemini(transcript_text: str) -> List[ActionItemExtracted]:
-    """Extract action items, processing large transcripts in chunks if necessary."""
-    chunks = _get_chunks(transcript_text)
-    all_items = []
-    
-    for chunk in chunks:
-        prompt = f"""
-You are an assistant that extracts action items from a meeting transcript.
-Return a JSON list of objects with "description", optional "assignee", and optional "deadline" (By When).
-Transcript:
-\"\"\"{chunk}\"\"\"
-"""
-        text = _gemini_chat(prompt)
-        if not text:
-            # Try heuristic for this chunk
-            all_items.extend(_heuristic_extract_action_items(chunk))
-            continue
-            
-        try:
-            data = json.loads(text)
-            all_items.extend([ActionItemExtracted(**item) for item in data])
-        except Exception as e:
-            print(f"Gemini action extraction error for chunk: {e}")
-            all_items.extend(_heuristic_extract_action_items(chunk))
-            
-    # Remove duplicates (simple description matching)
-    seen = set()
-    final_items = []
-    for item in all_items:
-        if item.description.lower() not in seen:
-            final_items.append(item)
-            seen.add(item.description.lower())
-            
-    return final_items[:20] # Limit results for dashboard
+    """Extract action items using the consolidated unified pipeline."""
+    return _unified_analyze_gemini(transcript_text).action_items
 
 def extract_decisions_gemini(transcript_text: str) -> List[DecisionExtracted]:
-    """Extract decisions, processing large transcripts in chunks if necessary."""
-    chunks = _get_chunks(transcript_text)
+    """Extract decisions using the consolidated unified pipeline."""
+    return _unified_analyze_gemini(transcript_text).decisions
+
+def summarize_gemini(transcript_text: str) -> str:
+    """Consolidated inside _unified_gemini_analysis but kept for compatibility."""
+    return _unified_analyze_gemini(transcript_text).summary
+
+def _unified_analyze_gemini(transcript_text: str) -> UnifiedAnalysis:
+    """
+    Consolidates Summary, Action Items, and Decisions into ONE Gemini call.
+    Uses large chunk sizes (100,000 chars) to minimize requests.
+    """
+    # Increased chunk size significantly to leverage Gemini Flash's context window
+    chunks = _get_chunks(transcript_text, chunk_size=120000)
+    
+    all_summaries = []
+    all_actions = []
     all_decisions = []
     
-    for chunk in chunks:
+    for i, chunk in enumerate(chunks):
         prompt = f"""
-You are an assistant that extracts decisions from a meeting transcript.
-Return a JSON list of objects with "description".
-Transcript:
-\"\"\"{chunk}\"\"\"
-"""
+        Analyze this meeting transcript (Part {i+1}/{len(chunks)}) and provide a structured JSON response.
+        
+        Required JSON structure:
+        {{
+            "summary": "A 3-5 sentence overview of the discussion points",
+            "action_items": [
+                {{"description": "Task details", "assignee": "Name or null", "deadline": "Date/Time or null"}}
+            ],
+            "decisions": [
+                {{"description": "Decision details"}}
+            ]
+        }}
+        
+        Transcript:
+        \"\"\"{chunk}\"\"\"
+        """
+        
         text = _gemini_chat(prompt)
         if not text:
-            # Try heuristic for this chunk
+            # Fallback to heuristics for this chunk
+            all_summaries.append(_heuristic_summarize(chunk))
+            all_actions.extend(_heuristic_extract_action_items(chunk))
             all_decisions.extend(_heuristic_extract_decisions(chunk))
             continue
             
         try:
-            data = json.loads(text)
-            all_decisions.extend([DecisionExtracted(**item) for item in data])
+            # Clean possible markdown blocks if response_mime_type was ignored
+            clean_text = text
+            if "```json" in text:
+                clean_text = text.split("```json")[1].split("```")[0].strip()
+            elif "```" in text:
+                clean_text = text.split("```")[1].split("```")[0].strip()
+            
+            data = json.loads(clean_text)
+            all_summaries.append(data.get("summary", ""))
+            
+            # Map items to models
+            for ai in data.get("action_items", []):
+                all_actions.append(ActionItemExtracted(**ai))
+            for dec in data.get("decisions", []):
+                all_decisions.append(DecisionExtracted(**dec))
+                
         except Exception as e:
-            print(f"Gemini decision extraction error for chunk: {e}")
+            print(f"[!] Unified extraction error for chunk {i}: {e}")
+            all_summaries.append(_heuristic_summarize(chunk))
+            all_actions.extend(_heuristic_extract_action_items(chunk))
             all_decisions.extend(_heuristic_extract_decisions(chunk))
-            
-    # Remove duplicates
-    seen = set()
-    final_decisions = []
-    for dec in all_decisions:
-        if dec.description.lower() not in seen:
-            final_decisions.append(dec)
-            seen.add(dec.description.lower())
-            
-    return final_decisions[:20]
 
-def summarize_gemini(transcript_text: str) -> str:
-    """Summarize the transcript, potentially in chunks for large files."""
-    chunks = _get_chunks(transcript_text, chunk_size=30000)
-    if len(chunks) == 1:
-        prompt = f"""
-Provide a comprehensive and highly detailed summary of the following meeting transcript. 
-The summary MUST follow this structure:
-1. **Overview**: A 3-sentence high-level summary.
-2. **Key Discussion Points**: A bulleted list (5-10 items) covering all major topics in depth.
-3. **Decisions & Conclusions**: A summary of what was final.
+    # Synthesis
+    final_summary = ""
+    if len(all_summaries) == 1:
+        final_summary = all_summaries[0]
+    elif len(all_summaries) > 1:
+        # One extra call to combine summaries if multiple chunks exist
+        combine_prompt = f"Synthesize these partial meeting summaries into one cohesive overview:\n\n" + "\n\n".join(all_summaries)
+        final_summary = _gemini_chat(combine_prompt) or all_summaries[0]
+    else:
+        final_summary = "No content analyzed."
 
-Transcript:
-\"\"\"{chunks[0]}\"\"\""""
-        text = _gemini_chat(prompt)
-        return text if text else _heuristic_summarize(transcript_text)
-        
-    # Multiple chunks: Summarize each and then combine
-    chunk_summaries = []
-    for i, chunk in enumerate(chunks):
-        prompt = f"""Capture all important details in a brief summary of this section (Part {i+1}).\nTranscript:\n\"\"\"{chunk}\"\"\""""
-        summary = _gemini_chat(prompt)
-        if summary: 
-            chunk_summaries.append(summary)
+    # Dedup and limit
+    seen_actions = set()
+    unique_actions = []
+    for a in all_actions:
+        key = a.description.lower().strip()
+        if key not in seen_actions:
+            unique_actions.append(a)
+            seen_actions.add(key)
             
-    if not chunk_summaries:
-        return _heuristic_summarize(transcript_text)
-        
-    # Final meta-summary
-    combined_prompt = f"""
-The following are detailed summaries from different parts of a long meeting. 
-Synthesize them into a rich, structured final summary.
-Include an **Overview**, **Key Highlights** (bullet points), and **Final Takeaways**.
+    seen_decisions = set()
+    unique_decisions = []
+    for d in all_decisions:
+        key = d.description.lower().strip()
+        if key not in seen_decisions:
+            unique_decisions.append(d)
+            seen_decisions.add(key)
 
-Summaries:
-\"\"\"{"\n".join(chunk_summaries)}\"\"\""""
-    final_text = _gemini_chat(combined_prompt)
-    return final_text if final_text else "\n\n".join(chunk_summaries[:5])
+    return UnifiedAnalysis(
+        summary=final_summary,
+        action_items=unique_actions[:25],
+        decisions=unique_decisions[:25]
+    )
 
 def generate_chat_response(query: str, context_chunks: List[str]) -> str:
     """Generate a chat response, with a local fallback if Gemini is rate-limited."""
@@ -588,7 +596,14 @@ def extract_graph_rebel(text: str):
 # Complete Transcript Analysis
 # ───────────────────────────────────────────────────────────────
 def analyze_transcript(transcript_text: str) -> TranscriptAnalysis:
-    summary = summarize_gemini(transcript_text)
+    # Single unified AI call replaces 3 sequential per-chunk extraction calls
+    print(f"[*] Processing unified AI analysis pipeline...")
+    analysis_result = _unified_analyze_gemini(transcript_text)
+    
+    summary = analysis_result.summary
+    action_items = analysis_result.action_items
+    decisions = analysis_result.decisions
+
     sentiment_segments = _get_sentiment(transcript_text)
     
     # Calculate overall sentiment
@@ -597,9 +612,6 @@ def analyze_transcript(transcript_text: str) -> TranscriptAnalysis:
     overall = "Neutral"
     if pos > neg: overall = "Positive"
     elif neg > pos: overall = "Negative"
-
-    action_items = extract_action_items_gemini(transcript_text)
-    decisions = extract_decisions_gemini(transcript_text)
 
     # 1. Base Graph from REBEL
     print("[*] Building Knowledge Graph (REBEL)...")
