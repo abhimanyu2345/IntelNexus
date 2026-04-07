@@ -233,7 +233,7 @@ def _gemini_chat(prompt: str, retries: int = 3) -> str:
             err_msg = str(e)
             if "429" in err_msg or "RESOURCE_EXHAUSTED" in err_msg:
                 if i < retries - 1:
-                    wait_time = (2 ** i) + 5  # Increased wait time for 429
+                    wait_time = (2 ** i) + 5  # 5s, 7s, 11s...
                     print(f"[*] Gemini rate limit hit. Retrying in {wait_time}s... (Attempt {i+1}/{retries})")
                     time.sleep(wait_time)
                     continue
@@ -419,7 +419,7 @@ def summarize_gemini(transcript_text: str) -> str:
 def _unified_analyze_gemini(transcript_text: str) -> UnifiedAnalysis:
     """
     Consolidates Summary, Action Items, and Decisions into ONE Gemini call.
-    Uses large chunk sizes (100,000 chars) to minimize requests.
+    Uses large chunk sizes (120,000 chars) to minimize requests.
     """
     # Increased chunk size significantly to leverage Gemini Flash's context window
     chunks = _get_chunks(transcript_text, chunk_size=120000)
@@ -653,27 +653,3 @@ def analyze_transcript(transcript_text: str) -> TranscriptAnalysis:
         graph_nodes=list(node_map.values()),
         graph_links=g_links
     )
-
-# ───────────────────────────────────────────────────────────────
-# Example Usage
-# ───────────────────────────────────────────────────────────────
-if __name__ == "__main__":
-    
-    transcript ="hello my name is johny. i ama the managere of this project"
-    
-    analysis = analyze_transcript(transcript)
-    emotions = analyze_emotions(transcript)
-    chat_response = generate_chat_response(
-        "Who is responsible for the new project?",
-        [analysis.summary]
-    )
-    
-    print("=== Transcript Analysis ===")
-    print(analysis.model_dump_json(indent=2))
-    
-    print("\n=== Emotion Segments ===")
-    for seg in emotions:
-        print(seg.model_dump_json(indent=2))
-    
-    print("\n=== Chat Response ===")
-    print(chat_response)
